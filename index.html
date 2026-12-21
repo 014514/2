@@ -922,6 +922,11 @@
                     請輸入帳號。
                 </div>
 
+                <!-- 全球伺服器連線狀態提示（方便確認跨電腦是否已連線） -->
+                <div id="auth-modal-net-status" class="text-[11px] font-bold text-center text-cyan-300/90">
+                    🌐 正在檢查全球伺服器連線...
+                </div>
+
                 <!-- 底部大顆圓角黃色主按鈕 -->
                 <button id="btn-auth-modal-submit" type="button" class="w-full py-3 rounded-xl bg-[#facc15] hover:bg-yellow-300 text-slate-950 font-black text-base shadow-lg shadow-yellow-500/20 cursor-pointer transition-colors">
                     登入
@@ -2499,6 +2504,7 @@
         function setNetDiagText(msg, statusType = 'info') {
             const el = document.getElementById('lobby-net-diag');
             const pingBadge = document.getElementById('hud-ping-badge');
+            const authStatus = document.getElementById('auth-modal-net-status');
             if (el) {
                 el.textContent = msg;
                 el.className = statusType === 'connected'
@@ -2506,6 +2512,14 @@
                     : (statusType === 'error'
                         ? 'text-[10px] text-amber-300 font-bold mt-0.5 leading-snug'
                         : 'text-[10px] text-cyan-300 font-bold mt-0.5 leading-snug');
+            }
+            if (authStatus) {
+                authStatus.textContent = msg;
+                authStatus.className = statusType === 'connected'
+                    ? 'text-[11px] font-black text-center text-emerald-300'
+                    : (statusType === 'error'
+                        ? 'text-[11px] font-bold text-center text-amber-300'
+                        : 'text-[11px] font-bold text-center text-cyan-300');
             }
             if (pingBadge) {
                 pingBadge.textContent = statusType === 'connected'
@@ -2543,14 +2557,14 @@
                     brokerIndex = (brokerIndex + 1) % GLOBAL_BROKERS.length;
                     initGlobalMqttRelay(false);
                 }
-            }, 3500);
+            }, 6000);
 
             try {
                 mqttClient = mqtt.connect(currentBroker.url, {
                     clientId: 'antidrug3d_' + myUid + '_' + Math.floor(Math.random() * 99999),
                     clean: true,
                     reconnectPeriod: 0,
-                    connectTimeout: 3200
+                    connectTimeout: 5500
                 });
 
                 mqttClient.on('connect', () => {
@@ -3303,6 +3317,15 @@
             const overlay = document.getElementById('auth-modal-overlay');
             if (!overlay) return;
             setAuthModalMode(defaultMode);
+            const authStatus = document.getElementById('auth-modal-net-status');
+            if (authStatus) {
+                authStatus.textContent = mqttConnected
+                    ? `🟢 已連線：${GLOBAL_BROKERS[brokerIndex % GLOBAL_BROKERS.length].name}`
+                    : '⚠️ 尚未連上全球伺服器（請先按大廳的 🔄 重新連線）';
+                authStatus.className = mqttConnected
+                    ? 'text-[11px] font-black text-center text-emerald-300'
+                    : 'text-[11px] font-bold text-center text-amber-300';
+            }
             overlay.classList.remove('hidden');
             const userInput = document.getElementById('auth-modal-username');
             if (userInput) {
@@ -3319,6 +3342,7 @@
         function handleAuthModalSubmit() {
             const userInput = document.getElementById('auth-modal-username');
             const passInput = document.getElementById('auth-modal-password');
+            const submitBtn = document.getElementById('btn-auth-modal-submit');
             const rawUser = (userInput && userInput.value.trim()) || '';
             const normalizedUser = rawUser.toLowerCase();
             const rawPass = (passInput && passInput.value) || '';
@@ -3339,22 +3363,83 @@
             const existingRecord = accountsDB[normalizedUser];
 
             if (authModalMode === 'login') {
-                if (!existingRecord || existingRecord.pinHash !== inputHash) {
-                    showAuthModalError('帳號或密碼錯誤。');
+                // 1. 本機已有紀錄且密碼相符 -> 直接秒登入並同步雲端
+                if (existingRecord && existingRecord.pinHash === inputHash) {
+                    accountUsername = normalizedUser;
+                    accountPinHash = inputHash;
+                    isAccountLoggedIn = true;
+                    applyProfileData(existingRecord);
+                    try {
+                        localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify({ username: accountUsername, pinHash: accountPinHash }));
+                        localStorage.setItem(LAST_USED_ACCOUNT_KEY, accountUsername);
+                    } catch (e) {}
+                    subscribeCloudAccountTopic();
+                    updateCloudAccountUI('✅ 帳號登入成功');
+                    closeAuthModal();
+                    showStreakBanner(`✅ 歡迎歸隊，${playerNickname}！`, `已成功讀取帳號「${accountUsername}」的經費 (${playerCoins}) 與警械升級！`);
                     return;
                 }
-                accountUsername = normalizedUser;
-                accountPinHash = inputHash;
-                isAccountLoggedIn = true;
-                applyProfileData(existingRecord);
-                try {
-                    localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify({ username: accountUsername, pinHash: accountPinHash }));
-                    localStorage.setItem(LAST_USED_ACCOUNT_KEY, accountUsername);
-                } catch (e) {}
-                subscribeCloudAccountTopic();
-                updateCloudAccountUI('✅ 帳號登入成功');
-                closeAuthModal();
-                showStreakBanner(`✅ 歡迎歸隊，${playerNickname}！`, `已成功讀取帳號「${accountUsername}」的經費 (${playerCoins}) 與警械升級！`);
+
+                // 2. 本機沒有紀錄（或密碼不同）-> 嘗試從 MQTT 雲端下載跨電腦帳號存檔
+                if (mqttClient && mqttConnected) {
+                    const safeUser = normalizedUser.replace(/[^a-z0-9_@.-]/g, '_');
+                    const tempTopic = `anti_drug_3d_cloud_profile_v3/${safeUser}_${inputHash}`;
+                    if (submitBtn) {
+                        submitBtn.disabled = true;
+                        submitBtn.textContent = '🔄 正在從雲端查詢帳號...';
+                    }
+                    hideAuthModalError();
+
+                    let resolved = false;
+                    const cleanup = () => {
+                        if (submitBtn) {
+                            submitBtn.disabled = false;
+                            submitBtn.textContent = '登入';
+                        }
+                        try { mqttClient.removeListener('message', onCloudLookup); } catch (e) {}
+                    };
+
+                    const onCloudLookup = (topic, msgBuf) => {
+                        if (topic !== tempTopic || resolved) return;
+                        try {
+                            const cloudData = JSON.parse(msgBuf.toString());
+                            if (cloudData && cloudData.pinHash === inputHash) {
+                                resolved = true;
+                                clearTimeout(lookupTimer);
+                                accountUsername = normalizedUser;
+                                accountPinHash = inputHash;
+                                isAccountLoggedIn = true;
+                                applyProfileData(cloudData);
+                                accountsDB[accountUsername] = cloudData;
+                                saveLocalAccountsDB(accountsDB);
+                                try {
+                                    localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify({ username: accountUsername, pinHash: accountPinHash }));
+                                    localStorage.setItem(LAST_USED_ACCOUNT_KEY, accountUsername);
+                                } catch (e) {}
+                                cloudProfileTopic = tempTopic;
+                                updateCloudAccountUI('✅ 雲端帳號已跨電腦同步');
+                                cleanup();
+                                closeAuthModal();
+                                showStreakBanner(`🌐 雲端帳號同步成功！`, `已從雲端下載「${accountUsername}」的經費 (${playerCoins}) 與所有警械升級！`);
+                            }
+                        } catch (e) {}
+                    };
+
+                    const lookupTimer = setTimeout(() => {
+                        if (resolved) return;
+                        resolved = true;
+                        cleanup();
+                        try { mqttClient.unsubscribe(tempTopic); } catch (e) {}
+                        showAuthModalError('帳號或密碼錯誤（雲端查無此帳號，請確認原本的電腦有按 💾 存檔，且兩台都已連上全球伺服器）。');
+                    }, 5000);
+
+                    mqttClient.on('message', onCloudLookup);
+                    mqttClient.subscribe(tempTopic, { qos: 1 });
+                    return;
+                }
+
+                showAuthModalError('⚠️ 目前尚未連上全球伺服器，無法查詢另一台電腦的帳號，請先按「🔄 重新連線全球伺服器」。');
+                return;
             } else {
                 if (existingRecord) {
                     showAuthModalError('此帳號已被註冊，請直接切換到登入。');
@@ -3373,9 +3458,9 @@
                 } catch (e) {}
                 subscribeCloudAccountTopic();
                 saveCloudAccountProfile(true);
-                updateCloudAccountUI('✅ 新帳號已註冊並存檔');
+                updateCloudAccountUI('✅ 新帳號已註冊並同步雲端');
                 closeAuthModal();
-                showStreakBanner(`🎉 新特警帳號註冊成功！`, `已建立帳號「${accountUsername}」，之後用同一組帳號密碼登入，存檔就會跟著你！`);
+                showStreakBanner(`🎉 新特警帳號註冊成功！`, `已建立帳號「${accountUsername}」並同步至雲端，其他電腦也可直接登入！`);
             }
         }
 
@@ -3556,9 +3641,11 @@
                 try {
                     localStorage.setItem(LAST_USED_ACCOUNT_KEY, accountUsername);
                 } catch (e) {}
-
-                if (mqttClient && mqttConnected && cloudProfileTopic) {
-                    mqttClient.publish(cloudProfileTopic, JSON.stringify(payload), { qos: 1, retain: true });
+                if (mqttClient && mqttConnected) {
+                    const safeUser = accountUsername.toLowerCase().replace(/[^a-z0-9_@.-]/g, '_');
+                    const directTopic = `anti_drug_3d_cloud_profile_v3/${safeUser}_${accountPinHash}`;
+                    cloudProfileTopic = directTopic;
+                    mqttClient.publish(directTopic, JSON.stringify(payload), { qos: 1, retain: true });
                 }
                 updateCloudAccountUI('✅ 進度已自動存檔');
                 if (!silent) {
